@@ -1,0 +1,93 @@
+# ezp2010.spec - command line tool for the EZP2010 SPI flash programmer,
+# packaged for ALT Linux p11 (AltLinux).
+#
+# NOTE (ASCII header): rpmbuild in ALT checks the beginning of a spec file
+# and refuses it ("does not appear to be a specfile") when it contains
+# non-ASCII bytes. This English header is therefore kept longer than 1 KiB
+# and all detailed comments in Russian follow below it. Do not shorten it
+# and do not put Russian text above the line of dashes.
+#
+# Package summary: ezp is an open source command line tool (Rust) for
+# the EZP2010 USB programmer of SPI flash and EEPROM chips (24/25/93
+# series): it shows programmer info, detects the chip, reads, writes
+# and erases it. The vendor software is Windows only. Typical use:
+# dump and reflash BIOS chips of motherboards, dashboards and routers.
+#
+# Upstream: https://github.com/hsorbo/ezp2010 (GPL-2.0).
+# The gear repo is a clone of upstream; branch afalina starts at the
+# upstream tag and adds only .gear/, README-AFALINA.md and
+# update-sources.sh. The tar rule packs the upstream tag.
+#
+# Build: ~/aflinux/git/RPM/build-gear.sh ezp2010 (hasher p11).
+# Update: ./update-sources.sh [-c] (merges the newest upstream tag, sets
+# Version and Release, adds a changelog entry, tags the commit).
+# Maintainer notes: README-AFALINA.md in this repository.
+# -------------------------------------------------------------------------
+# Пакет ezp2010: программа ezp для программатора EZP2010 (SPI Flash,
+# EEPROM 24/25/93): info, detect, read, write, erase. Примеры:
+#   ezp info
+#   ezp detect
+#   ezp read --type=W25Q64 bios.bin
+#   ezp write --type=W25Q64 bios.bin
+# Список микросхем: ezp list. Доступ к USB: от root или правило udev
+# (ставится этим пакетом, группа uucp, как у других программаторов).
+#
+# Крейты Rust: vendor/ (cargo vendor) и Cargo.lock в git. Встроенный в
+# крейт libusb1-sys исходник libusb удалён: собирается с системной
+# libusb-1.0 (pkg-config); контрольные суммы vendor пересчитывает
+# cargo-vendor-checksum.
+
+Name: ezp2010
+Version: 0.1
+Release: alt1
+Summary: Command line tool for the EZP2010 SPI flash programmer
+License: GPL-2.0
+Group: Development/Other
+Url: https://github.com/hsorbo/ezp2010
+Packager: antioff <nobody@altlinux.org>
+
+Source0: %name-%version.tar
+Source1: vendor.tar
+Source2: Cargo.lock
+
+BuildRequires(pre): rpm-build-rust
+BuildRequires: rust-cargo cargo-vendor-checksum pkg-config libusb-devel
+
+%description
+ezp reads, writes, erases and detects SPI flash and EEPROM chips with
+the EZP2010 USB programmer. The vendor software is Windows only; this
+is an open source replacement for Linux.
+
+%prep
+%setup -a1
+cp %SOURCE2 Cargo.lock
+mkdir -p .cargo
+cat > .cargo/config.toml <<EOF2
+[source.crates-io]
+replace-with = "vendored-sources"
+
+[source.vendored-sources]
+directory = "vendor"
+EOF2
+cargo-vendor-checksum --all
+
+%build
+cargo build %_smp_mflags --offline --release --locked
+
+%install
+install -pDm755 target/release/ezp %buildroot%_bindir/ezp
+# доступ к программатору EZP2010 (USB 10c4:f5a0) для группы uucp
+mkdir -p %buildroot%_udevrulesdir
+cat > %buildroot%_udevrulesdir/60-ezp2010.rules <<EOF2
+SUBSYSTEM=="usb", ATTR{idVendor}=="10c4", ATTR{idProduct}=="f5a0", MODE="0660", GROUP="uucp", TAG+="uaccess"
+EOF2
+
+%files
+# README.md и roms.md в upstream появились после тега v0.1
+%doc LICENSE
+%_bindir/ezp
+%_udevrulesdir/60-ezp2010.rules
+
+%changelog
+* Sun Dec 20 2026 antioff <nobody@altlinux.org> 0.1-alt1
+- Initial build for p11 (AltLinux) from upstream tag v0.1.

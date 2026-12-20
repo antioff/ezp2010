@@ -1,0 +1,9 @@
+# Правила gear для ezp2010 (AltLinux).
+# Дерево upstream (github.com/hsorbo/ezp2010) по тегу v<версия>
+# -> ezp2010-<версия>.tar; крейты Rust для сборки без сети лежат в
+# vendor/ (cargo vendor) -> vendor.tar; Cargo.lock (у upstream его нет,
+# сделан cargo generate-lockfile) копируется как есть.
+spec: .gear/ezp2010.spec
+tar: v@version@:. name=@name@-@version@
+tar: vendor name=vendor
+copy: Cargo.lock
