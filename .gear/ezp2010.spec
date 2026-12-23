@@ -16,7 +16,8 @@
 # Upstream: https://github.com/hsorbo/ezp2010 (GPL-2.0).
 # The gear repo is a clone of upstream; branch afalina starts at the
 # upstream tag and adds only .gear/, README-AFALINA.md and
-# update-sources.sh. The tar rule packs the upstream tag.
+# update-sources.sh. The tar rule packs the upstream tag; our source
+# changes live in .gear/ezp2010-0.1-alt-fixes.patch.
 #
 # Build: ~/aflinux/git/RPM/build-gear.sh ezp2010 (hasher p11).
 # Update: ./update-sources.sh [-c] (merges the newest upstream tag, sets
@@ -39,7 +40,7 @@
 
 Name: ezp2010
 Version: 0.1
-Release: alt1
+Release: alt2
 Summary: Command line tool for the EZP2010 SPI flash programmer
 License: GPL-2.0
 Group: Development/Other
@@ -49,6 +50,9 @@ Packager: antioff <nobody@altlinux.org>
 Source0: %name-%version.tar
 Source1: vendor.tar
 Source2: Cargo.lock
+Source3: fake-ezp2010.c
+Source4: check-ezp.sh
+Patch0: ezp2010-0.1-alt-fixes.patch
 
 BuildRequires(pre): rpm-build-rust
 BuildRequires: rust-cargo cargo-vendor-checksum pkg-config libusb-devel
@@ -60,6 +64,7 @@ is an open source replacement for Linux.
 
 %prep
 %setup -a1
+%patch0 -p1
 cp %SOURCE2 Cargo.lock
 mkdir -p .cargo
 cat > .cargo/config.toml <<EOF2
@@ -82,6 +87,12 @@ cat > %buildroot%_udevrulesdir/60-ezp2010.rules <<EOF2
 SUBSYSTEM=="usb", ATTR{idVendor}=="10c4", ATTR{idProduct}=="f5a0", MODE="0660", GROUP="uucp", TAG+="uaccess"
 EOF2
 
+%check
+# тесты upstream и прогон ezp на имитации программатора (LD_PRELOAD)
+cargo test %_smp_mflags --offline --release --locked
+gcc -shared -fPIC %optflags $(pkg-config --cflags libusb-1.0) -o fake-ezp2010.so %SOURCE3
+sh %SOURCE4 target/release/ezp $PWD/fake-ezp2010.so
+
 %files
 # README.md и roms.md в upstream появились после тега v0.1
 %doc LICENSE
@@ -89,5 +100,14 @@ EOF2
 %_udevrulesdir/60-ezp2010.rules
 
 %changelog
+* Wed Dec 23 2026 antioff <nobody@altlinux.org> 0.1-alt2
+- Fixed timeouts of repeated runs: the USB configuration is not set again,
+  a programmer that does not answer is reset once.
+- Errors go to stderr with exit status 1 (were exit status 0).
+- read: the output file is written only after a complete read.
+- write: a file whose size differs from the chip size is refused.
+- info: the programmer version is no longer cut by two characters.
+- Added %%check with a simulated programmer.
+
 * Sun Dec 20 2026 antioff <nobody@altlinux.org> 0.1-alt1
 - Initial build for p11 (AltLinux) from upstream tag v0.1.

@@ -7,3 +7,7 @@ spec: .gear/ezp2010.spec
 tar: v@version@:. name=@name@-@version@
 tar: vendor name=vendor
 copy: Cargo.lock
+# наши правки исходников и проверка на имитации программатора (%check)
+copy: .gear/*.patch
+copy: .gear/fake-ezp2010.c
+copy: .gear/check-ezp.sh

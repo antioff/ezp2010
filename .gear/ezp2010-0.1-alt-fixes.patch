@@ -1,0 +1,261 @@
+Fix repeated runs, exit status and handling of incomplete reads and writes.
+
+diff -ru a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs	2022-10-12 22:43:23.000000000 +0300
++++ b/src/lib.rs	2026-12-23 18:37:24.057036349 +0300
+@@ -124,12 +124,12 @@
+     }
+ 
+     pub fn process_version(data: &Vec<u8>) -> Result<String, Box<dyn std::error::Error>> {
+-        if data[..2] != [0x17, 0x1e] {
++        if !data.starts_with(&[0x17, 0x1e]) {
+             return Err(Box::new(MyError::new("No")));
+         }
+         //core::slice::ascii::escape_ascii
+-        let end = data[2..].iter().position(|x| x == &0x00).unwrap_or(0);
+-        return Ok(String::from_utf8(data[2..end].to_vec())?);
++        let end = data[2..].iter().position(|x| x == &0x00).unwrap_or(data.len() - 2);
++        return Ok(String::from_utf8(data[2..2 + end].to_vec())?);
+     }
+ 
+     pub fn create_serial_cmd() -> Vec<u8> {
+@@ -137,7 +137,7 @@
+     }
+ 
+     pub fn process_serial(data: &Vec<u8>) -> Result<String, Box<dyn std::error::Error>> {
+-        if data[..2] != [0x18, 0x10] {
++        if data.len() < 16 || data[..2] != [0x18, 0x10] {
+             return Err(Box::new(MyError::new("No")));
+         }
+         //TODO: Why 2x 0xff at end?
+@@ -307,7 +307,12 @@
+             let config = device.config_descriptor(0)?;
+ 
+             handle.set_auto_detach_kernel_driver(true)?;
+-            handle.set_active_configuration(config.number())?;
++            // SET_CONFIGURATION resets the data toggles on the host side only:
++            // the programmer keeps its own and drops the next command as a
++            // duplicate. Send it only when the configuration really differs.
++            if handle.active_configuration()? != config.number() {
++                handle.set_active_configuration(config.number())?;
++            }
+ 
+             let iface = only_interface(&config);
+             handle.claim_interface(iface.number())?;
+@@ -340,6 +345,50 @@
+         }
+     }
+     const TIMEOUT: Duration = core::time::Duration::from_millis(10000);
++    const SYNC_TIMEOUT: Duration = core::time::Duration::from_millis(1000);
++    const DRAIN_TIMEOUT: Duration = core::time::Duration::from_millis(50);
++    const DRAIN_MAX_READS: usize = 16;
++
++    impl UsbProgrammer<'_> {
++        /// Drops data left unread by a previous (interrupted) run.
++        fn drain(&self) {
++            let mut buf: [u8; 4096] = [0x00; 4096];
++            for _ in 0..DRAIN_MAX_READS {
++                if self
++                    .handle
++                    .read_bulk(self.fin.address(), &mut buf, DRAIN_TIMEOUT)
++                    .is_err()
++                {
++                    break;
++                }
++            }
++        }
++
++        fn ping(&self) -> Result<(), Box<dyn std::error::Error>> {
++            let mut buf: [u8; 512] = [0x00; 512];
++            let cmd = crate::ezp_commands::create_version_cmd();
++            self.handle
++                .write_bulk(self.fout.address(), &cmd, SYNC_TIMEOUT)?;
++            let read = self
++                .handle
++                .read_bulk(self.fin.address(), &mut buf, SYNC_TIMEOUT)?;
++            crate::ezp_commands::process_version(&buf[..read].to_vec())?;
++            return Ok(());
++        }
++
++        /// Makes sure the programmer answers; if not, resets it once.
++        pub fn sync(&self) -> Result<(), Box<dyn std::error::Error>> {
++            self.drain();
++            if self.ping().is_ok() {
++                return Ok(());
++            }
++            self.handle.reset()?;
++            self.drain();
++            return self.ping().map_err(|e| {
++                format!("Programmer does not respond ({}), reconnect it to USB", e).into()
++            });
++        }
++    }
+ 
+     impl Programmer for UsbProgrammer<'_> {
+         fn write(&self, buf: &[u8]) -> Result<usize, rusb::Error> {
+@@ -361,21 +410,21 @@
+ 
+     pub fn get_serial(p: &UsbProgrammer) -> Result<String, Box<dyn std::error::Error>> {
+         let mut data: [u8; 512] = [0x00; 512];
+-        let _ = p.write(&ezp_commands::create_serial_cmd());
++        p.write(&ezp_commands::create_serial_cmd())?;
+         let read = p.read(&mut data)?;
+         return Ok(ezp_commands::process_serial(&data[..read].to_vec())?);
+     }
+ 
+     pub fn get_version(p: &UsbProgrammer) -> Result<String, Box<dyn std::error::Error>> {
+         let mut data: [u8; 512] = [0x00; 512];
+-        let _ = p.write(&ezp_commands::create_version_cmd());
++        p.write(&ezp_commands::create_version_cmd())?;
+         let read = p.read(&mut data)?;
+         return Ok(ezp_commands::process_version(&data[..read].to_vec())?);
+     }
+ 
+     pub fn self_test(p: &UsbProgrammer) -> Result<String, Box<dyn std::error::Error>> {
+         let mut data: [u8; 512] = [0x00; 512];
+-        let _ = p.write(&ezp_commands::create_self_test_cmd());
++        p.write(&ezp_commands::create_self_test_cmd())?;
+         let _ = p.read(&mut data)?;
+         std::thread::sleep(std::time::Duration::from_millis(100));
+         let read = p.read(&mut data)?;
+@@ -385,7 +434,7 @@
+     pub fn detect(p: &UsbProgrammer) -> Result<String, Box<dyn std::error::Error>> {
+         let mut data: [u8; 5] = [0x00; 5];
+         let cmd = &ezp_commands::create_detect_cmd(&ChipType::Spi);
+-        let _ = p.write(cmd);
++        p.write(cmd)?;
+         std::thread::sleep(std::time::Duration::from_millis(100));
+         let _ = p.read(&mut data)?;
+         let (man,dev) = ezp_commands::process_detect_cmd(&data)?;
+@@ -402,7 +451,7 @@
+         let mut data: [u8; 4096] = [0x00; 4096];
+         let cmd =
+             &ezp_commands::create_read_cmd(&chip.chip_type, chip.size, chip.flags(), chip.is5v());
+-        let _ = p.write(cmd);
++        p.write(cmd)?;
+         std::thread::sleep(std::time::Duration::from_millis(100));
+         let read = p.read(&mut data)?;
+         ezp_commands::process_read_cmd(&data[..read])?;
+@@ -411,13 +460,13 @@
+         loop {
+             let read = p.read(&mut data)?;
+             total += read;
+-            writer.write(&data[..read])?;
+-            if read < 4096 {
++            writer.write_all(&data[..read])?;
++            if read < 4096 || total >= chip.size as usize {
+                 break;
+             }
+         }
+         if total != chip.size as usize {
+-            println!("Size mismatch got {} expected {}", total, chip.size);
++            return Err(format!("Size mismatch got {} expected {}", total, chip.size).into());
+         }
+         return Ok(());
+     }
+@@ -434,13 +483,16 @@
+             chip.write_flag,
+             chip.is5v(),
+         );
+-        let _ = p.write(cmd);
++        p.write(cmd)?;
+         std::thread::sleep(std::time::Duration::from_millis(100));
+         let read = p.read(&mut data)?;
+         ezp_commands::process_write_cmd(&data[..read])?;
+         let mut total: usize = 0;
+         loop {
+             let read = reader.read(&mut data)?;
++            if read == 0 {
++                break;
++            }
+             p.write(&data[..read])?;
+             total += read;
+             if total >= chip.size as usize {
+@@ -448,7 +500,7 @@
+             }
+         }
+         if total != chip.size as usize {
+-            println!("Size mismatch got {} expected {}", total, chip.size);
++            return Err(format!("Size mismatch got {} expected {}", total, chip.size).into());
+         }
+         return Ok(());
+     }
+@@ -463,7 +515,7 @@
+         let erase_done: [u8; 3] = [0x13, 0x01, 0x00];
+         let mut response: [u8; 3] = [0x00, 0x00, 0x00];
+ 
+-        let _ = p.write(&cmd_start_erase);
++        p.write(&cmd_start_erase)?;
+         let _ = p.read(&mut response)?;
+         if response != start_erase_success {
+             return Err(Box::new(crate::ezp_commands::MyError::new(
+@@ -471,7 +523,7 @@
+             )));
+         }
+         loop {
+-            let _ = p.write(&cmd_erase);
++            p.write(&cmd_erase)?;
+             let _ = p.read(&mut response)?;
+             if response == erase_done {
+                 return Ok(());
+diff -ru a/src/main.rs b/src/main.rs
+--- a/src/main.rs	2022-10-12 22:43:23.000000000 +0300
++++ b/src/main.rs	2026-12-23 18:37:24.057131330 +0300
+@@ -25,6 +25,7 @@
+                 .exactly_one()
+                 .map_err(|_| "not found")?;
+             let p = UsbProgrammer::create_programmer(usb.handle, &ifdesc);
++            p.sync()?;
+             match arg.command {
+                 arguments::Command::Info => {
+                     println!(
+@@ -37,22 +38,32 @@
+                 arguments::Command::Read(x) => {
+                     let chip = db::get_by_product_name(&x.chip_type);
+                     match chip {
+-                        None => println!("Chip not found: {}", x.chip_type),
++                        None => return Err(format!("Chip not found: {}", x.chip_type).into()),
+                         Some(chip) => {
+                             println!("Reading....");
+-                            let mut f = std::fs::File::create(x.file)?;
+-                            programming::read(&p, &chip, &mut f)?;
++                            // the file is touched only after a complete read
++                            let mut data: Vec<u8> = vec![];
++                            programming::read(&p, &chip, &mut data)?;
++                            std::fs::write(&x.file, &data)?;
+                         }
+                     }
+                 }
+                 arguments::Command::Write(x) => {
+                     let chip = db::get_by_product_name(&x.chip_type);
+                     match chip {
+-                        None => println!("Chip not found: {}", x.chip_type),
++                        None => return Err(format!("Chip not found: {}", x.chip_type).into()),
+                         Some(chip) => {
++                            let data = std::fs::read(&x.file)?;
++                            if data.len() != chip.size as usize {
++                                return Err(format!(
++                                    "File size {} does not match chip size {}, nothing written",
++                                    data.len(),
++                                    chip.size
++                                )
++                                .into());
++                            }
+                             println!("Writing....");
+-                            let mut f = std::fs::File::open(x.file)?;
+-                            programming::write(&p, &chip, &mut f)?;
++                            programming::write(&p, &chip, &mut data.as_slice())?;
+                         }
+                     }
+                 }
+@@ -87,6 +98,9 @@
+     let args = arguments::EzpArgs::parse();
+     match mein(args) {
+         Ok(_) => (),
+-        Err(e) => println!("{}", e),
++        Err(e) => {
++            eprintln!("{}", e);
++            std::process::exit(1);
++        }
+     }
+ }
