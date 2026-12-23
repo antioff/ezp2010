@@ -11,3 +11,9 @@ copy: Cargo.lock
 copy: .gear/*.patch
 copy: .gear/fake-ezp2010.c
 copy: .gear/check-ezp.sh
+# окно ezp-gui, его проверка, значок меню
+copy: .gear/ezp-gui
+copy: .gear/check-gui.py
+copy: .gear/ezp-gui.desktop
+copy: .gear/ezp2010.svg
+copy: .gear/ezp2010-*.png

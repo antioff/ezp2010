@@ -11,7 +11,8 @@
  *
  * Переменные: FAKE_STATE файл состояния (обязательно); FAKE_DEAD=1 не
  * отвечать; FAKE_SHORT=1 оборвать данные чтения; FAKE_ZLP=1 завершать
- * данные чтения пустым пакетом.
+ * данные чтения пустым пакетом; FAKE_FLAKY=1 менять один байт при каждом
+ * чтении; FAKE_BADTEST=1 самотест с ошибкой.
  */
 #include <libusb.h>
 #include <fcntl.h>
@@ -72,15 +73,26 @@ static void command(const unsigned char *d, int n)
 		memcpy(r, "\x18\x10" "SERIAL-1234567", 16);
 		push(r, 18); break;
 	case 0xf3:
-		push("\xf3\x01\x00", 3); push("Hardware test ok!", 17); break;
+		push("\xf3\x01\x00", 3); 
+		if (flag("FAKE_BADTEST")) push("Hardware test error!", 20);
+		else push("Hardware test ok!", 17);
+		break;
 	case 0x11: {
 		int size = d[7] << 24 | d[8] << 16 | d[9] << 8 | d[10];
 		push("\x11\x01\x00", 3);
+		if (flag("FAKE_FLAKY")) s->mem[size / 2] ^= 1;	/* плохой контакт */
 		if (flag("FAKE_SHORT")) size = size / 2 + 1;
 		for (int i = 0; i < size; i += 64)
 			push(s->mem + i, size - i < 64 ? size - i : 64);
 		if (flag("FAKE_ZLP") && size % 4096 == 0) push("", 0);
 		break; }
+	case 0x15:	/* код EF 13, первая с ним в списке W25P80 */
+		push("\x15\x02\xef\x13", 4); break;
+	case 0x14:
+		push("\x14\x01\x01", 3); break;
+	case 0x13:
+		memset(s->mem, 0xff, CHIP);
+		push("\x13\x01\x00", 3); break;
 	case 0x12:
 		s->wleft = d[7] << 24 | d[8] << 16 | d[9] << 8 | d[10];
 		s->wpos = 0;

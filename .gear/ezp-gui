@@ -1,0 +1,618 @@
+#!/usr/bin/python3
+# ezp-gui: окно для программатора EZP2010 поверх команды ezp.
+#
+# С USB окно само не работает: каждая операция это отдельный запуск ezp,
+# поэтому в окне и в терминале поведение одинаковое. Список микросхем берётся
+# из «ezp list --tsv», ход операции из «--progress».
+#
+# Прочитанное или открытое из файла лежит в буфере (справа), запись и
+# проверка берут данные из буфера.
+import os
+import re
+import shutil
+import sys
+import tempfile
+
+from PyQt6.QtCore import (QAbstractTableModel, QProcess, QSettings,
+                          QSortFilterProxyModel, Qt)
+from PyQt6.QtGui import QFontDatabase, QIcon
+from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox,
+                             QComboBox, QFileDialog, QGridLayout, QGroupBox,
+                             QHBoxLayout, QHeaderView, QLabel, QLineEdit,
+                             QMainWindow, QMessageBox, QPlainTextEdit,
+                             QProgressBar, QPushButton, QSplitter, QTableView,
+                             QVBoxLayout, QWidget)
+
+# EZP_BIN: другой исполняемый файл ezp (для проверки на имитации)
+EZP = os.environ.get("EZP_BIN", "ezp")
+TYPES = {"Spi": "SPI Flash", "EE24": "EEPROM 24 (I2C)",
+         "EE25": "EEPROM 25 (SPI)", "EE93": "EEPROM 93 (Microwire)"}
+ERRORS = [
+    ("Programmer not found", "Программатор не найден. Подключите EZP2010 по USB."),
+    ("does not respond", "Программатор не отвечает. Переподключите его по USB."),
+    ("Access denied", "Нет прав на программатор. Переподключите его; при работе "
+     "по SSH нужна группа uucp."),
+    ("Resource busy", "Программатор занят другой программой."),
+    ("Detect chip error", "Микросхема не определилась. Проверьте её положение в панели."),
+    ("not d", "Микросхема ответила, но в списке её нет. Выберите тип вручную."),
+    ("Size mismatch", "Чтение оборвалось: получены не все данные."),
+    ("timed out", "Программатор не ответил вовремя. Переподключите его по USB."),
+    ("No such device", "Программатор отключился во время работы."),
+]
+
+
+def human(n):
+    if n >= 1 << 20 and n % (1 << 20) == 0:
+        return f"{n >> 20} МБ"
+    if n >= 1024 and n % 1024 == 0:
+        return f"{n >> 10} КБ"
+    return f"{n} Б"
+
+
+class ChipModel(QAbstractTableModel):
+    HEAD = ["Микросхема", "Производитель", "Объём", "Тип", "Питание"]
+
+    def __init__(self, chips):
+        super().__init__()
+        self.chips = chips
+
+    def rowCount(self, parent=None):
+        return 0 if parent is not None and parent.isValid() else len(self.chips)
+
+    def columnCount(self, parent=None):
+        return len(self.HEAD)
+
+    def headerData(self, n, orient, role=Qt.ItemDataRole.DisplayRole):
+        if role == Qt.ItemDataRole.DisplayRole and orient == Qt.Orientation.Horizontal:
+            return self.HEAD[n]
+
+    def data(self, idx, role=Qt.ItemDataRole.DisplayRole):
+        c = self.chips[idx.row()]
+        if role == Qt.ItemDataRole.DisplayRole:
+            return [c["name"], c["vendor"], human(c["size"]),
+                    TYPES.get(c["type"], c["type"]).split(" (")[0],
+                    c["volt"].replace(".", ",") + " В"][idx.column()]
+        if role == Qt.ItemDataRole.UserRole:  # ключ сортировки
+            return [c["name"], c["vendor"], c["size"], c["type"], c["volt"]][idx.column()]
+
+
+class ChipFilter(QSortFilterProxyModel):
+    def __init__(self):
+        super().__init__()
+        self.words, self.kind = [], ""
+        self.setSortRole(Qt.ItemDataRole.UserRole)
+
+    def set(self, text, kind):
+        self.words, self.kind = text.lower().split(), kind
+        self.invalidate()
+
+    def filterAcceptsRow(self, row, parent):
+        c = self.sourceModel().chips[row]
+        s = (c["name"] + " " + c["vendor"]).lower()
+        return (not self.kind or c["type"] == self.kind) and all(w in s for w in self.words)
+
+
+class HexModel(QAbstractTableModel):
+    HEAD = ["Адрес", "00 01 02 03 04 05 06 07  08 09 0A 0B 0C 0D 0E 0F", "Текст"]
+
+    def __init__(self):
+        super().__init__()
+        self.buf = b""
+
+    def set(self, data):
+        self.beginResetModel()
+        self.buf = data
+        self.endResetModel()
+
+    def rowCount(self, parent=None):
+        return 0 if parent is not None and parent.isValid() else (len(self.buf) + 15) // 16
+
+    def columnCount(self, parent=None):
+        return 3
+
+    def headerData(self, n, orient, role=Qt.ItemDataRole.DisplayRole):
+        if role == Qt.ItemDataRole.DisplayRole and orient == Qt.Orientation.Horizontal:
+            return self.HEAD[n]
+        if role == Qt.ItemDataRole.TextAlignmentRole:
+            return Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+
+    def data(self, idx, role=Qt.ItemDataRole.DisplayRole):
+        if role != Qt.ItemDataRole.DisplayRole:
+            return None
+        a = idx.row() * 16
+        d = self.buf[a:a + 16]
+        if idx.column() == 0:
+            return f"{a:06X}"
+        if idx.column() == 1:
+            return d[:8].hex(" ").upper() + "  " + d[8:].hex(" ").upper()
+        return "".join(chr(b) if 32 <= b < 127 else "." for b in d)
+
+
+class Window(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Программатор EZP2010")
+        self.setWindowIcon(QIcon.fromTheme("ezp2010"))
+        self.settings = QSettings("ezp2010", "ezp-gui")
+        self.tmp = tempfile.mkdtemp(prefix="ezp-gui-")
+        self.buffer = None        # bytes или None
+        self.source = ""          # откуда буфер
+        self.saved = set()        # микросхемы, прочитанные в этом сеансе
+        self.test_bad = False     # последний самотест с ошибкой
+        self.steps = []           # оставшиеся шаги операции
+        self.stopping = False
+        self.locked = False       # идёт запись или стирание
+        self.last_error = ""
+        self.proc = QProcess(self)
+        self.proc.readyReadStandardOutput.connect(self.on_out)
+        self.proc.readyReadStandardError.connect(self.on_err)
+        self.proc.finished.connect(self.on_finished)
+        self.proc.errorOccurred.connect(self.on_start_error)
+        self.build()
+        self.load_chips()
+        self.update_state()
+
+    # ----- окно -----
+    def build(self):
+        self.setMinimumSize(1100, 560)
+        self.resize(1320, 760)
+
+        self.search = QLineEdit(placeholderText="Поиск, например W25Q64 или 93C46")
+        self.search.setClearButtonEnabled(True)
+        self.kind = QComboBox()
+        self.kind.addItem("Все типы", "")
+        for k, v in TYPES.items():
+            self.kind.addItem(v, k)
+        self.detect_btn = QPushButton("Определить")
+        self.detect_btn.setToolTip("Узнать SPI Flash в панели. Другие типы программатор "
+                                   "определять не умеет, их выбирают из списка.")
+        self.chips = QTableView()
+        self.filter = ChipFilter()
+        self.chips.setModel(self.filter)
+        self.chips.setSortingEnabled(True)
+        self.chips.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.chips.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.chips.verticalHeader().hide()
+        self.chips.setAlternatingRowColors(True)
+        self.count = QLabel()
+        left = QGroupBox("Поддерживаемые микросхемы")
+        l = QVBoxLayout(left)
+        row = QHBoxLayout()
+        row.addWidget(self.search, 1)
+        row.addWidget(self.kind)
+        l.addLayout(row)
+        l.addWidget(self.chips, 1)
+        row = QHBoxLayout()
+        row.addWidget(self.count, 1)
+        row.addWidget(self.detect_btn)
+        l.addLayout(row)
+
+        self.chip_label = QLabel()
+        self.chip_label.setStyleSheet("font-weight: bold")
+        self.chip_label.setWordWrap(True)
+        self.info_btn = QPushButton("Проверить программатор")
+        self.read_btn = QPushButton("Прочитать")
+        self.write_btn = QPushButton("Записать")
+        self.verify_btn = QPushButton("Сравнить")
+        self.verify_btn.setToolTip("Прочитать микросхему и сравнить с буфером")
+        self.erase_btn = QPushButton("Стереть")
+        self.erase_btn.setToolTip("Только для SPI Flash")
+        self.twice = QCheckBox("Читать дважды и сравнивать")
+        self.twice.setChecked(True)
+        self.pre_erase = QCheckBox("Стереть перед записью")
+        self.pre_erase.setChecked(True)
+        self.post_verify = QCheckBox("Сравнить после записи")
+        self.post_verify.setChecked(True)
+        ops = QGroupBox("Микросхема")
+        g = QGridLayout(ops)
+        g.addWidget(self.chip_label, 0, 0, 1, 3)
+        g.addWidget(self.info_btn, 0, 3)
+        for i, b in enumerate([self.read_btn, self.write_btn, self.verify_btn, self.erase_btn]):
+            g.addWidget(b, 1, i)
+            g.setColumnStretch(i, 1)
+        g.addWidget(self.twice, 2, 0)
+        g.addWidget(self.pre_erase, 2, 1)
+        g.addWidget(self.post_verify, 2, 2)
+
+        self.open_btn = QPushButton("Открыть файл…")
+        self.save_btn = QPushButton("Сохранить в файл…")
+        self.buf_label = QLabel()
+        self.buf_label.setWordWrap(True)
+        self.hex = HexModel()
+        self.view = QTableView()
+        self.view.setModel(self.hex)
+        self.view.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
+        self.view.horizontalHeader().setFont(self.view.font())
+        self.view.verticalHeader().hide()
+        self.view.setShowGrid(False)
+        self.view.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        fm = self.view.fontMetrics()
+        self.view.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
+        self.view.verticalHeader().setDefaultSectionSize(fm.height() + 4)
+        self.view.setColumnWidth(0, fm.horizontalAdvance("0") * 9)
+        self.view.setColumnWidth(1, fm.horizontalAdvance("0") * 51)
+        self.view.horizontalHeader().setStretchLastSection(True)
+        buf = QGroupBox("Буфер")
+        b = QVBoxLayout(buf)
+        row = QHBoxLayout()
+        row.addWidget(self.buf_label, 1)
+        row.addWidget(self.open_btn)
+        row.addWidget(self.save_btn)
+        b.addLayout(row)
+        b.addWidget(self.view, 1)
+
+        self.log = QPlainTextEdit(readOnly=True)
+        self.log.setMaximumBlockCount(1000)
+        self.log.setFixedHeight(120)
+        self.bar = QProgressBar()
+        self.bar.setTextVisible(True)
+        self.stop_btn = QPushButton("Остановить")
+        row = QHBoxLayout()
+        row.addWidget(self.bar, 1)
+        row.addWidget(self.stop_btn)
+        right = QWidget()
+        r = QVBoxLayout(right)
+        r.setContentsMargins(0, 0, 0, 0)
+        r.addWidget(ops)
+        r.addWidget(buf, 1)
+        r.addLayout(row)
+        r.addWidget(self.log)
+        split = QSplitter()
+        split.addWidget(left)
+        split.addWidget(right)
+        split.setSizes([580, 740])
+        split.setStretchFactor(1, 1)
+        left.setMinimumWidth(560)
+        split.setChildrenCollapsible(False)
+        w = QWidget()
+        QVBoxLayout(w).addWidget(split)
+        self.setCentralWidget(w)
+
+        self.search.textChanged.connect(self.refilter)
+        self.kind.currentIndexChanged.connect(self.refilter)
+        self.info_btn.clicked.connect(self.do_info)
+        self.detect_btn.clicked.connect(self.do_detect)
+        self.read_btn.clicked.connect(self.do_read)
+        self.write_btn.clicked.connect(self.do_write)
+        self.verify_btn.clicked.connect(self.do_verify)
+        self.erase_btn.clicked.connect(self.do_erase)
+        self.open_btn.clicked.connect(self.do_open)
+        self.save_btn.clicked.connect(self.do_save)
+        self.stop_btn.clicked.connect(self.do_stop)
+
+    def load_chips(self):
+        chips, p = [], QProcess()
+        p.start(EZP, ["list", "--tsv"])
+        if p.waitForStarted(5000) and p.waitForFinished(10000):
+            for line in bytes(p.readAllStandardOutput()).decode("utf-8", "replace").splitlines():
+                f = line.split("\t")
+                if len(f) == 5:
+                    chips.append(dict(vendor=f[0], name=f[1], size=int(f[2]), type=f[3], volt=f[4]))
+        if not chips:
+            self.say(f"Не удалось получить список микросхем: команда «{EZP} list --tsv» не сработала.")
+        self.model = ChipModel(chips)
+        self.filter.setSourceModel(self.model)
+        self.chips.sortByColumn(0, Qt.SortOrder.AscendingOrder)
+        h = self.chips.horizontalHeader()
+        for i, w in enumerate([165, 115, 70, 0, 80]):
+            if w:
+                self.chips.setColumnWidth(i, w)
+        h.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        self.chips.selectionModel().selectionChanged.connect(self.update_state)
+        self.refilter()
+        last = self.settings.value("chip", "")
+        if last:
+            self.select_chip(last)
+
+    def refilter(self):
+        self.filter.set(self.search.text(), self.kind.currentData())
+        self.count.setText(f"Показано {self.filter.rowCount()} из {self.model.rowCount()}")
+        self.update_state()
+
+    def chip(self):
+        rows = self.chips.selectionModel().selectedRows()
+        return self.model.chips[self.filter.mapToSource(rows[0]).row()] if rows else None
+
+    def select_chip(self, name):
+        for i, c in enumerate(self.model.chips):
+            if c["name"] == name:
+                idx = self.filter.mapFromSource(self.model.index(i, 0))
+                if not idx.isValid():     # скрыта поиском
+                    self.search.clear()
+                    self.kind.setCurrentIndex(0)
+                    idx = self.filter.mapFromSource(self.model.index(i, 0))
+                self.chips.selectRow(idx.row())
+                self.chips.scrollTo(idx, QAbstractItemView.ScrollHint.PositionAtCenter)
+                return True
+        return False
+
+    def busy(self):
+        return bool(self.steps) or self.proc.state() != QProcess.ProcessState.NotRunning
+
+    def update_state(self, *_):
+        c, idle, spi = self.chip(), not self.busy(), False
+        if c:
+            spi = c["type"] == "Spi"
+            self.chip_label.setText(f"{c['name']}, {c['vendor']}, {human(c['size'])}, "
+                                    f"{c['volt'].replace('.', ',')} В")
+        else:
+            self.chip_label.setText("Выберите микросхему в списке слева")
+        fits = bool(c and self.buffer is not None and len(self.buffer) == c["size"])
+        for w in (self.chips, self.search, self.kind, self.info_btn, self.detect_btn, self.open_btn):
+            w.setEnabled(idle)
+        self.read_btn.setEnabled(idle and bool(c))
+        self.write_btn.setEnabled(idle and fits)
+        self.verify_btn.setEnabled(idle and fits)
+        self.erase_btn.setEnabled(idle and spi)
+        self.pre_erase.setEnabled(idle and spi)
+        self.twice.setEnabled(idle)
+        self.post_verify.setEnabled(idle)
+        self.save_btn.setEnabled(idle and self.buffer is not None)
+        self.stop_btn.setEnabled(not idle and not self.locked)
+        if self.buffer is None:
+            self.buf_label.setText("Пусто. Прочитайте микросхему или откройте файл.")
+        else:
+            t = f"{self.source}, {human(len(self.buffer))}"
+            if c and not fits:
+                t += f". Не подходит к {c['name']}: нужно {human(c['size'])}"
+            self.buf_label.setText(t)
+
+    def say(self, text):
+        self.log.appendPlainText(text)
+
+    def ask(self, title, text):
+        """Подтверждение опасного действия, по умолчанию «Нет»."""
+        m = QMessageBox(QMessageBox.Icon.Warning, title, text, parent=self)
+        yes = m.addButton(title, QMessageBox.ButtonRole.AcceptRole)
+        no = m.addButton("Отмена", QMessageBox.ButtonRole.RejectRole)
+        m.setDefaultButton(no)
+        m.setEscapeButton(no)
+        m.exec()
+        return m.clickedButton() is yes
+
+    # ----- запуск ezp -----
+    def run(self, steps):
+        """steps: список (подпись, аргументы ezp, что делать при успехе, опасный шаг)."""
+        self.steps, self.stopping = steps, False
+        self.next_step()
+
+    def next_step(self):
+        if not self.steps:
+            self.locked = False
+            self.bar.setRange(0, 1)
+            self.bar.setValue(0)
+            self.bar.setFormat("")
+            self.update_state()
+            return
+        title, args, _, self.locked = self.steps[0]
+        self.out, self.err, self.last_error = b"", b"", ""
+        self.say(title + "…")
+        self.bar.setFormat(title)
+        self.bar.setRange(0, 0)
+        self.proc.start(EZP, args)
+        self.update_state()
+
+    def on_out(self):
+        self.out += bytes(self.proc.readAllStandardOutput())
+
+    def on_err(self):
+        self.err += bytes(self.proc.readAllStandardError())
+        *lines, self.err = self.err.split(b"\n")
+        for raw in lines:
+            line = raw.decode("utf-8", "replace")
+            m = re.fullmatch(r"progress (\d+) (\d+)", line)
+            if m:
+                self.bar.setRange(0, int(m[2]))
+                self.bar.setValue(int(m[1]))
+                self.bar.setFormat(self.steps[0][0] + ": %p%" if self.steps else "%p%")
+            elif line.strip():
+                self.last_error = line.strip()
+
+    def fail(self, text):
+        self.steps = []
+        self.say("Ошибка: " + text)
+        self.next_step()
+
+    def on_start_error(self, e):
+        if e == QProcess.ProcessError.FailedToStart:
+            self.fail(f"не удалось запустить «{EZP}».")
+
+    def on_finished(self, code, status):
+        if not self.steps:
+            return
+        self.on_out()
+        self.on_err()
+        if self.stopping:
+            self.steps = []
+            self.say("Остановлено.")
+            self.next_step()
+            return
+        if status != QProcess.ExitStatus.NormalExit or code != 0:
+            raw = self.last_error or self.err.decode("utf-8", "replace").strip()
+            text = next((r for k, r in ERRORS if k in raw), raw or "ezp завершился аварийно.")
+            if self.locked:
+                text += " Содержимое микросхемы могло измениться, прочитайте её заново."
+            self.fail(text)
+            return
+        done = self.steps.pop(0)[2]
+        if done:
+            err = done(self.out.decode("utf-8", "replace"))
+            if err:
+                self.fail(err)
+                return
+        self.next_step()
+
+    def do_stop(self):
+        if self.busy() and not self.locked:
+            self.stopping = True
+            self.proc.kill()
+
+    # ----- действия -----
+    def path(self, name):
+        return os.path.join(self.tmp, name)
+
+    def read_step(self, title, chip, name, done):
+        f = self.path(name)
+        if os.path.exists(f):
+            os.unlink(f)
+
+        def loaded(_):
+            with open(f, "rb") as h:
+                data = h.read()
+            return done(data)
+        return (title, ["read", "--progress", "-t", chip["name"], f], loaded, False)
+
+    def do_info(self):
+        def done(out):
+            self.test_bad = "error" in out.lower()
+            self.say(out.strip())
+            if self.test_bad:
+                self.say("Самотест с ошибкой. Выньте микросхему из панели и повторите проверку. "
+                         "Если ошибка осталась, похоже на неисправность программатора: не пишите им.")
+        self.run([("Проверка программатора", ["info"], done, False)])
+
+    def do_detect(self):
+        def done(out):
+            name = out.strip()
+            if not self.select_chip(name):
+                return f"микросхемы {name} нет в списке."
+            c = self.chip()
+            self.say(f"Определена {name}. У похожих микросхем бывает одинаковый код, "
+                     f"сверьте маркировку и объём ({human(c['size'])}).")
+        self.run([("Определение микросхемы", ["detect"], done, False)])
+
+    def do_read(self):
+        c, first = self.chip(), []
+        self.settings.setValue("chip", c["name"])
+
+        def accept(data):
+            self.set_buffer(data, f"Прочитано из {c['name']}")
+            self.saved.add(c["name"])
+            self.say(f"Прочитано {len(data)} байт.")
+            if len(set(data)) == 1:
+                self.say(f"Все байты равны {data[0]:02X}: микросхема пустая, "
+                         "либо нет контакта, либо выбран не тот тип.")
+
+        def second(data):
+            if data != first[0]:
+                n = sum(a != b for a, b in zip(data, first[0]))
+                return (f"два чтения различаются ({n} байт). Проверьте контакт в панели. "
+                        "Буфер не изменён.")
+            self.say("Два чтения совпали.")
+            accept(data)
+        if self.twice.isChecked():
+            self.run([self.read_step("Чтение 1 из 2", c, "r1.bin", first.append),
+                      self.read_step("Чтение 2 из 2", c, "r2.bin", second)])
+        else:
+            self.run([self.read_step("Чтение", c, "r1.bin", accept)])
+
+    def verify_step(self, chip, data):
+        def check(got):
+            if got == data:
+                self.say("Содержимое микросхемы совпадает с буфером.")
+                return None
+            bad = [i for i, (a, b) in enumerate(zip(got, data)) if a != b]
+            return f"не совпадает {len(bad)} байт, первый по адресу {bad[0]:06X}."
+        return self.read_step("Сравнение", chip, "v.bin", check)
+
+    def do_verify(self):
+        self.run([self.verify_step(self.chip(), self.buffer)])
+
+    def warnings(self, chip):
+        t = ""
+        if chip["name"] not in self.saved:
+            t += ("\n\nСтарое содержимое в этом сеансе не читали. Если оно нужно, "
+                  "сначала прочитайте микросхему и сохраните файл.")
+        if self.test_bad:
+            t += "\n\nПоследний самотест программатора завершился с ошибкой."
+        return t
+
+    def do_write(self):
+        c, data = self.chip(), self.buffer
+        if not self.ask("Записать", f"Записать буфер ({self.source}) в {c['name']}? "
+                        "Прежнее содержимое микросхемы пропадёт." + self.warnings(c)):
+            return
+        self.settings.setValue("chip", c["name"])
+        f = self.path("w.bin")
+        with open(f, "wb") as h:
+            h.write(data)
+        steps = []
+        if c["type"] == "Spi" and self.pre_erase.isChecked():
+            steps.append(("Стирание", ["erase"], None, True))
+        steps.append(("Запись", ["write", "--progress", "-t", c["name"], f],
+                      lambda _: self.say(f"Передано {len(data)} байт."), True))
+        if self.post_verify.isChecked():
+            steps.append(self.verify_step(c, data))
+        self.run(steps)
+
+    def do_erase(self):
+        c = self.chip()
+        if self.ask("Стереть", f"Стереть {c['name']} целиком?" + self.warnings(c)):
+            self.run([("Стирание", ["erase"], lambda _: self.say("Стёрто."), True)])
+
+    def set_buffer(self, data, source):
+        self.buffer, self.source = data, source
+        self.hex.set(data)
+        self.update_state()
+
+    def do_open(self):
+        f, _ = QFileDialog.getOpenFileName(self, "Открыть файл", self.settings.value("dir", ""),
+                                           "Образы (*.bin *.rom *.BIN *.ROM);;Все файлы (*)")
+        if f:
+            self.load_file(f)
+
+    def load_file(self, f):
+        try:
+            if os.path.getsize(f) > 64 << 20:
+                raise OSError("файл больше 64 МБ")
+            with open(f, "rb") as h:
+                data = h.read()
+        except OSError as e:
+            self.say(f"Ошибка: не удалось открыть {f}: {e.strerror or e}")
+            return
+        self.settings.setValue("dir", os.path.dirname(f))
+        self.set_buffer(data, os.path.basename(f))
+        self.say(f"Открыт {f}, {len(data)} байт.")
+
+    def do_save(self):
+        f, _ = QFileDialog.getSaveFileName(self, "Сохранить в файл",
+                                           os.path.join(self.settings.value("dir", ""), "dump.bin"),
+                                           "Образы (*.bin);;Все файлы (*)")
+        if f:
+            self.save_file(f)
+
+    def save_file(self, f):
+        try:
+            with open(f, "wb") as h:
+                h.write(self.buffer)
+        except OSError as e:
+            self.say(f"Ошибка: не удалось сохранить {f}: {e.strerror or e}")
+            return
+        self.settings.setValue("dir", os.path.dirname(f))
+        self.say(f"Сохранено в {f}.")
+
+    def closeEvent(self, e):
+        if self.busy() and self.locked:
+            QMessageBox.information(self, "Идёт запись",
+                                    "Дождитесь окончания записи или стирания.")
+            e.ignore()
+            return
+        self.do_stop()
+        self.proc.waitForFinished(2000)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+        e.accept()
+
+
+def main():
+    app = QApplication(sys.argv)
+    app.setApplicationName("ezp-gui")
+    app.setDesktopFileName("ezp-gui")
+    w = Window()
+    w.show()
+    if len(app.arguments()) > 1:
+        w.load_file(app.arguments()[1])
+    return app.exec()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

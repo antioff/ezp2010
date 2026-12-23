@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=EZP2010 Programmer
+Name[ru]=Программатор EZP2010
+Comment=Read and write SPI flash and EEPROM chips
+Comment[ru]=Чтение и запись микросхем SPI Flash и EEPROM
+Exec=ezp-gui %f
+Icon=ezp2010
+Terminal=false
+Categories=Development;Electronics;Qt;
+Keywords=flash;eeprom;bios;25;24;93;
+Keywords[ru]=прошивка;микросхема;программатор;биос;

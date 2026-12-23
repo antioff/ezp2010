@@ -1,0 +1,130 @@
+Machine readable chip list and progress reports, used by ezp-gui.
+
+diff -ru a/src/arguments.rs b/src/arguments.rs
+--- a/src/arguments.rs	2026-12-23 19:34:50.672567708 +0300
++++ b/src/arguments.rs	2026-12-23 19:34:50.685894993 +0300
+@@ -25,7 +25,14 @@
+     /// Detect rom
+     Detect,
+     /// Shows available flash rom type
+-    List,
++    List(ListCommand),
++}
++
++#[derive(Debug, Args)]
++pub struct ListCommand {
++    /// Tab separated output for programs: vendor, name, bytes, type, volts
++    #[arg(long = "tsv")]
++    pub tsv: bool,
+ }
+ 
+ #[derive(Debug, Args)]
+@@ -33,5 +40,8 @@
+     /// Type of rom. [ezp2000 list] for list
+     #[arg(short = 't', long = "type", value_name = "type")]
+     pub chip_type: String,
+-    pub file: String
++    pub file: String,
++    /// Report progress to stderr as "progress DONE TOTAL"
++    #[arg(long = "progress")]
++    pub progress: bool,
+ }
+diff -ru a/src/main.rs b/src/main.rs
+--- a/src/main.rs	2026-12-23 19:34:50.672639504 +0300
++++ b/src/main.rs	2026-12-23 19:34:50.685978123 +0300
+@@ -12,6 +12,42 @@
+         .unwrap();
+ }
+ 
++/// Passes data through and reports the number of bytes to stderr.
++struct Progress<T> {
++    inner: T,
++    done: usize,
++    total: usize,
++    enabled: bool,
++}
++
++impl<T> Progress<T> {
++    fn report(&mut self, n: usize) {
++        self.done += n;
++        if self.enabled && n > 0 {
++            eprintln!("progress {} {}", self.done, self.total);
++        }
++    }
++}
++
++impl<T: std::io::Write> std::io::Write for Progress<T> {
++    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
++        let n = self.inner.write(buf)?;
++        self.report(n);
++        return Ok(n);
++    }
++    fn flush(&mut self) -> std::io::Result<()> {
++        return self.inner.flush();
++    }
++}
++
++impl<T: std::io::Read> std::io::Read for Progress<T> {
++    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
++        let n = self.inner.read(buf)?;
++        self.report(n);
++        return Ok(n);
++    }
++}
++
+ fn mein(arg: arguments::EzpArgs) -> Result<(), Box<dyn std::error::Error>> {
+     match arg.command {
+         arguments::Command::Read(_)
+@@ -42,9 +78,14 @@
+                         Some(chip) => {
+                             println!("Reading....");
+                             // the file is touched only after a complete read
+-                            let mut data: Vec<u8> = vec![];
++                            let mut data = Progress {
++                                inner: Vec::<u8>::new(),
++                                done: 0,
++                                total: chip.size as usize,
++                                enabled: x.progress,
++                            };
+                             programming::read(&p, &chip, &mut data)?;
+-                            std::fs::write(&x.file, &data)?;
++                            std::fs::write(&x.file, &data.inner)?;
+                         }
+                     }
+                 }
+@@ -63,7 +104,13 @@
+                                 .into());
+                             }
+                             println!("Writing....");
+-                            programming::write(&p, &chip, &mut data.as_slice())?;
++                            let mut source = Progress {
++                                inner: data.as_slice(),
++                                done: 0,
++                                total: chip.size as usize,
++                                enabled: x.progress,
++                            };
++                            programming::write(&p, &chip, &mut source)?;
+                         }
+                     }
+                 }
+@@ -77,7 +124,19 @@
+                 _ => println!("noop"),
+             }
+         }
+-        arguments::Command::List => {
++        arguments::Command::List(l) if l.tsv => {
++            for x in ezp::db::getall() {
++                println!(
++                    "{}\t{}\t{}\t{:?}\t{}",
++                    x.vendor_name,
++                    x.product_name,
++                    x.size,
++                    x.chip_type,
++                    if x.is5v() { "5" } else { "3.3" }
++                );
++            }
++        }
++        arguments::Command::List(_) => {
+             for x in ezp::db::getall() {
+                 let size_s = human_format::Formatter::new()
+                     .with_separator("")

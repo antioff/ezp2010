@@ -17,7 +17,8 @@
 # The gear repo is a clone of upstream; branch afalina starts at the
 # upstream tag and adds only .gear/, README-AFALINA.md and
 # update-sources.sh. The tar rule packs the upstream tag; our source
-# changes live in .gear/ezp2010-0.1-alt-fixes.patch.
+# changes live in .gear/ezp2010-0.1-alt-*.patch. The window (ezp-gui,
+# Python and PyQt6) is ours and runs the ezp command for every operation.
 #
 # Build: ~/aflinux/git/RPM/build-gear.sh ezp2010 (hasher p11).
 # Update: ./update-sources.sh [-c] (merges the newest upstream tag, sets
@@ -40,7 +41,7 @@
 
 Name: ezp2010
 Version: 0.1
-Release: alt2
+Release: alt3
 Summary: Command line tool for the EZP2010 SPI flash programmer
 License: GPL-2.0
 Group: Development/Other
@@ -52,19 +53,32 @@ Source1: vendor.tar
 Source2: Cargo.lock
 Source3: fake-ezp2010.c
 Source4: check-ezp.sh
+Source5: ezp-gui
+Source6: check-gui.py
+Source7: ezp-gui.desktop
+Source8: ezp2010.svg
+Source9: ezp2010-48.png
+Source10: ezp2010-128.png
 Patch0: ezp2010-0.1-alt-fixes.patch
+Patch1: ezp2010-0.1-alt-gui-support.patch
 
-BuildRequires(pre): rpm-build-rust
+BuildRequires(pre): rpm-build-rust rpm-build-python3
 BuildRequires: rust-cargo cargo-vendor-checksum pkg-config libusb-devel
+# для прогона окна в %%check
+BuildRequires: python3-module-PyQt6
+
+Requires: python3-module-PyQt6 icon-theme-hicolor
 
 %description
 ezp reads, writes, erases and detects SPI flash and EEPROM chips with
 the EZP2010 USB programmer. The vendor software is Windows only; this
-is an open source replacement for Linux.
+is an open source replacement for Linux. The package also contains
+ezp-gui, a window with a searchable list of supported chips (Russian).
 
 %prep
 %setup -a1
 %patch0 -p1
+%patch1 -p1
 cp %SOURCE2 Cargo.lock
 mkdir -p .cargo
 cat > .cargo/config.toml <<EOF2
@@ -81,6 +95,12 @@ cargo build %_smp_mflags --offline --release --locked
 
 %install
 install -pDm755 target/release/ezp %buildroot%_bindir/ezp
+# окно и значок в меню
+install -pDm755 %SOURCE5 %buildroot%_bindir/ezp-gui
+install -pDm644 %SOURCE7 %buildroot%_desktopdir/ezp-gui.desktop
+install -pDm644 %SOURCE8 %buildroot%_iconsdir/hicolor/scalable/apps/ezp2010.svg
+install -pDm644 %SOURCE9 %buildroot%_iconsdir/hicolor/48x48/apps/ezp2010.png
+install -pDm644 %SOURCE10 %buildroot%_iconsdir/hicolor/128x128/apps/ezp2010.png
 # доступ к программатору EZP2010 (USB 10c4:f5a0) для группы uucp
 mkdir -p %buildroot%_udevrulesdir
 cat > %buildroot%_udevrulesdir/60-ezp2010.rules <<EOF2
@@ -92,14 +112,23 @@ EOF2
 cargo test %_smp_mflags --offline --release --locked
 gcc -shared -fPIC %optflags $(pkg-config --cflags libusb-1.0) -o fake-ezp2010.so %SOURCE3
 sh %SOURCE4 target/release/ezp $PWD/fake-ezp2010.so
+python3 %SOURCE6 %SOURCE5 target/release/ezp fake-ezp2010.so
 
 %files
 # README.md и roms.md в upstream появились после тега v0.1
 %doc LICENSE
 %_bindir/ezp
+%_bindir/ezp-gui
+%_desktopdir/ezp-gui.desktop
+%_iconsdir/hicolor/*/apps/ezp2010.*
 %_udevrulesdir/60-ezp2010.rules
 
 %changelog
+* Wed Dec 23 2026 antioff <nobody@altlinux.org> 0.1-alt3
+- Added ezp-gui: a window with a list of supported chips, reading, writing,
+  comparing and erasing, and a menu entry.
+- ezp: list --tsv, read and write --progress.
+
 * Wed Dec 23 2026 antioff <nobody@altlinux.org> 0.1-alt2
 - Fixed timeouts of repeated runs: the USB configuration is not set again,
   a programmer that does not answer is reset once.
